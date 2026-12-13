@@ -306,71 +306,125 @@ def get_hypernetworks():
 model_keyword_installed = write_model_keyword_path()
 
 
-def _get_lora():
-    """
-    Write a list of all lora.
-    Fallback method for when the built-in Lora.networks module is not available.
-    """
-    # Get a list of all lora in the folder
-    lora_paths = [
-        Path(l)
-        for l in glob.glob(LORA_PATH.joinpath("**/*").as_posix(), recursive=True)
-    ]
-    # Get hashes
-    valid_loras = [
-        lf
-        for lf in lora_paths
-        if lf.suffix in {".safetensors", ".ckpt", ".pt"} and lf.is_file()
-    ]
+def _scan_model_dirs(dirs: list[Path]) -> list[Path]:
+    found: list[Path] = []
+    seen: set[str] = set()
+    for base in dirs:
+        if base is None or not base.exists():
+            continue
+        for raw in glob.glob(base.joinpath("**/*").as_posix(), recursive=True):
+            lf = Path(raw)
+            if lf.suffix.lower() in {".safetensors", ".ckpt", ".pt"} and lf.is_file():
+                real = os.path.realpath(str(lf))
+                if real not in seen:
+                    seen.add(real)
+                    found.append(lf.absolute())
+    return found
 
-    return valid_loras
+
+def _is_under_any(path: Path, bases: list[Path]) -> bool:
+    abs_p = path.absolute()
+    res_p = None
+    for base in bases:
+        if base is None:
+            continue
+        if abs_p.is_relative_to(base.absolute()):
+            return True
+        if res_p is None:
+            res_p = abs_p.resolve()
+        if res_p.is_relative_to(base.resolve()):
+            return True
+    return False
+
+
+def _relative_display_name(path: Path, bases: list[Path]) -> str:
+    sorted_bases = sorted([b for b in bases if b is not None], key=lambda b: len(b.parts), reverse=True)
+    abs_p = path.absolute()
+    for base in sorted_bases:
+        if abs_p.is_relative_to(base.absolute()):
+            return abs_p.relative_to(base.absolute()).as_posix()
+    res_p = abs_p.resolve()
+    for base in sorted_bases:
+        base_res = base.resolve()
+        if res_p.is_relative_to(base_res):
+            return res_p.relative_to(base_res).as_posix()
+    return path.stem
+
+
+_builtin_networks = None
+_builtin_lora = None
+try:
+    from modules import extensions
+    _lora_builtin_dir = Path(extensions.extensions_builtin_dir).joinpath("Lora").as_posix()
+    if _lora_builtin_dir not in sys.path:
+        sys.path.append(_lora_builtin_dir)
+    try:
+        import networks as _builtin_networks  # pyright: ignore [reportMissingImports]
+    except Exception:
+        _builtin_networks = None
+    try:
+        import lora as _builtin_lora  # pyright: ignore [reportMissingImports]
+    except Exception:
+        _builtin_lora = None
+except Exception:
+    pass
+
+
+def _get_builtin_available_networks():
+    if _builtin_networks is not None and hasattr(_builtin_networks, "available_networks"):
+        return _builtin_networks.available_networks
+    if _builtin_lora is not None and hasattr(_builtin_lora, "available_loras"):
+        return _builtin_lora.available_loras
+    return None
+
+
+def _get_lora():
+    """Return a list of all LoRA model paths across configured LoRA directories."""
+    lora_dirs = get_lora_dirs()
+    lyco_dirs = get_lyco_dirs()
+    lyco_only_dirs = [
+        ly for ly in lyco_dirs
+        if ly.exists() and not any(lo.exists() and ly.samefile(lo) for lo in lora_dirs)
+    ]
+    avail = _get_builtin_available_networks()
+    if avail:
+        results: list[Path] = []
+        seen: set[str] = set()
+        for model in avail.values():
+            filename = getattr(model, "filename", None)
+            if not filename:
+                continue
+            p = Path(filename).absolute()
+            if _is_under_any(p, lora_dirs) or not _is_under_any(p, lyco_only_dirs):
+                real = os.path.realpath(str(p))
+                if real not in seen:
+                    seen.add(real)
+                    results.append(p)
+        if results:
+            return results
+    return _scan_model_dirs(lora_dirs)
 
 
 def _get_lyco():
-    """
-    Write a list of all LyCORIS/LOHA from https://github.com/KohakuBlueleaf/a1111-sd-webui-lycoris
-    Fallback method for when the built-in Lora.networks module is not available.
-    """
-    # Get a list of all LyCORIS in the folder
-    lyco_paths = [
-        Path(ly)
-        for ly in glob.glob(LYCO_PATH.joinpath("**/*").as_posix(), recursive=True)
-    ]
-
-    # Get hashes
-    valid_lycos = [
-        lyf
-        for lyf in lyco_paths
-        if lyf.suffix in {".safetensors", ".ckpt", ".pt"} and lyf.is_file()
-    ]
-    return valid_lycos
-
-
-# Attempt to use the build-in Lora.networks Lora/LyCORIS models lists.
-try:
-    import sys
-    from modules import extensions
-    sys.path.append(Path(extensions.extensions_builtin_dir).joinpath("Lora").as_posix())
-    import lora  # pyright: ignore [reportMissingImports]
-
-    def _get_lora():
-        return [
-            Path(model.filename).absolute()
-            for model in lora.available_loras.values()
-            if Path(model.filename).absolute().is_relative_to(LORA_PATH)
-        ]
-
-    def _get_lyco():
-        return [
-            Path(model.filename).absolute()
-            for model in lora.available_loras.values()
-            if Path(model.filename).absolute().is_relative_to(LYCO_PATH)
-        ]
-
-except Exception as e:
-    pass
-    # no need to report
-    # print(f'Exception setting-up performant fetchers: {e}')
+    """Return a list of all LyCORIS/LOHA model paths across configured LyCORIS directories."""
+    lyco_dirs = get_lyco_dirs()
+    avail = _get_builtin_available_networks()
+    if avail:
+        results: list[Path] = []
+        seen: set[str] = set()
+        for model in avail.values():
+            filename = getattr(model, "filename", None)
+            if not filename:
+                continue
+            p = Path(filename).absolute()
+            if _is_under_any(p, lyco_dirs):
+                real = os.path.realpath(str(p))
+                if real not in seen:
+                    seen.add(real)
+                    results.append(p)
+        if results:
+            return results
+    return _scan_model_dirs(lyco_dirs)
 
 
 def is_visible(p: Path) -> bool:
@@ -383,13 +437,13 @@ def is_visible(p: Path) -> bool:
 
 def get_lora():
     """Write a list of all lora"""
-    # Get hashes
+    lora_dirs = get_lora_dirs()
     valid_loras = _get_lora()
     loras_with_hash = []
     for l in valid_loras:
         if not l.exists() or not l.is_file() or not is_visible(l):
             continue
-        name = l.relative_to(LORA_PATH).as_posix()
+        name = _relative_display_name(l, lora_dirs)
         if model_keyword_installed:
             hash = get_lora_simple_hash(l)
         else:
@@ -401,13 +455,13 @@ def get_lora():
 
 def get_lyco():
     """Write a list of all LyCORIS/LOHA from https://github.com/KohakuBlueleaf/a1111-sd-webui-lycoris"""
-    # Get hashes
+    lyco_dirs = get_lyco_dirs()
     valid_lycos = _get_lyco()
     lycos_with_hash = []
     for ly in valid_lycos:
         if not ly.exists() or not ly.is_file() or not is_visible(ly):
             continue
-        name = ly.relative_to(LYCO_PATH).as_posix()
+        name = _relative_display_name(ly, lyco_dirs)
         if model_keyword_installed:
             hash = get_lora_simple_hash(ly)
         else:
@@ -546,18 +600,23 @@ def write_temp_files(skip_wildcard_refresh = False):
     if model_keyword_installed:
         load_hash_cache()
 
-    lora_exists = LORA_PATH is not None and LORA_PATH.exists()
+    lora_dirs = [p for p in get_lora_dirs() if p.exists()]
+    lora_exists = len(lora_dirs) > 0
     if lora_exists:
         lora = get_lora()
         if lora:
             write_to_temp_file('lora.txt', lora)
 
-    lyco_exists = LYCO_PATH is not None and LYCO_PATH.exists()
-    if lyco_exists and not (lora_exists and LYCO_PATH.samefile(LORA_PATH)):
+    lyco_dirs = [p for p in get_lyco_dirs() if p.exists()]
+    unique_lyco_dirs = [
+        ly_dir for ly_dir in lyco_dirs
+        if not any(ly_dir.samefile(lo_dir) for lo_dir in lora_dirs)
+    ]
+    if unique_lyco_dirs:
         lyco = get_lyco()
         if lyco:
             write_to_temp_file('lyco.txt', lyco)
-    elif lyco_exists and lora_exists and LYCO_PATH.samefile(LORA_PATH):
+    elif lyco_dirs and lora_exists:
         print("tag_autocomplete_helper: LyCORIS path is the same as LORA path, skipping")
 
     if model_keyword_installed:
@@ -596,10 +655,12 @@ def on_ui_settings():
         "tac_tagFile": shared.OptionInfo("danbooru.csv", "Tag filename", gr.Dropdown, lambda: {"choices": csv_files_withnone}, refresh=update_tag_files),
         # Active in settings
         "tac_active": shared.OptionInfo(True, "Enable Tag Autocompletion"),
-        "tac_activeIn.txt2img": shared.OptionInfo(True, "Active in txt2img").needs_restart(),
-        "tac_activeIn.img2img": shared.OptionInfo(True, "Active in img2img").needs_restart(),
-        "tac_activeIn.negativePrompts": shared.OptionInfo(True, "Active in negative prompts").needs_restart(),
-        "tac_activeIn.thirdParty": shared.OptionInfo(True, "Active in third party textboxes").info("See <a href=\"https://github.com/DominikDoom/a1111-sd-webui-tagcomplete#-features\" target=\"_blank\">README</a> for supported extensions").needs_restart(),
+        "tac_activeIn.txt2img": shared.OptionInfo(True, "Active in txt2img"),
+        "tac_activeIn.img2img": shared.OptionInfo(True, "Active in img2img"),
+        "tac_activeIn.video": shared.OptionInfo(True, "Active in Video"),
+        "tac_activeIn.audio": shared.OptionInfo(True, "Active in Audio"),
+        "tac_activeIn.negativePrompts": shared.OptionInfo(True, "Active in negative prompts"),
+        "tac_activeIn.thirdParty": shared.OptionInfo(True, "Active in third party textboxes").info("See <a href=\"https://github.com/DominikDoom/a1111-sd-webui-tagcomplete#-features\" target=\"_blank\">README</a> for supported extensions"),
         "tac_activeIn.modelList": shared.OptionInfo("", "Black/Whitelist models").info("Model names [with file extension] or their hashes, separated by commas"),
         "tac_activeIn.modelListMode": shared.OptionInfo("Blacklist", "Mode to use for model list", gr.Dropdown, lambda: {"choices": ["Blacklist","Whitelist"]}),
         # Results related settings
@@ -607,7 +668,7 @@ def on_ui_settings():
         "tac_maxResults": shared.OptionInfo(5, "Maximum results"),
         "tac_showAllResults": shared.OptionInfo(False, "Show all results"),
         "tac_resultStepLength": shared.OptionInfo(100, "How many results to load at once"),
-        "tac_delayTime": shared.OptionInfo(100, "Time in ms to wait before triggering completion again").needs_restart(),
+        "tac_delayTime": shared.OptionInfo(100, "Time in ms to wait before triggering completion again"),
         "tac_useWildcards": shared.OptionInfo(True, "Search for wildcards"),
         "tac_sortWildcardResults": shared.OptionInfo(True, "Sort wildcard file contents alphabetically").info("If your wildcard files have a specific custom order, disable this to keep it"),
         "tac_wildcardExclusionList": shared.OptionInfo("", "Wildcard folder exclusion list").info("Add folder names that shouldn't be searched for wildcards, separated by comma.").needs_restart(),
@@ -761,31 +822,63 @@ def get_style_mtime():
 last_style_mtime = get_style_mtime()
 
 def api_tac(_: gr.Blocks, app: FastAPI):
-    async def get_json_info(base_path: Path, filename: str = None):
-        if base_path is None or (not base_path.exists()):
+    def _existing_bases(base_paths) -> list[Path]:
+        if base_paths is None:
+            return []
+        if isinstance(base_paths, (list, tuple)):
+            return [p for p in base_paths if p is not None and p.exists()]
+        return [base_paths] if base_paths.exists() else []
+
+    def _is_unsafe_name(name: str | None) -> bool:
+        if not name:
+            return True
+        p = Path(name)
+        return p.is_absolute() or ".." in p.parts
+
+    def _is_safe_file_in_base(candidate: Path, base_resolved: Path) -> bool:
+        try:
+            return candidate.is_file() and candidate.resolve().is_relative_to(base_resolved)
+        except Exception:
+            return False
+
+    async def get_json_info(base_paths, filename: str = None):
+        bases = _existing_bases(base_paths)
+        if not bases or _is_unsafe_name(filename):
             return Response(status_code=404)
 
         try:
-            json_candidates = glob.glob(base_path.as_posix() + f"/**/{glob.escape(filename)}.json", recursive=True)
-            if json_candidates is not None and len(json_candidates) > 0 and Path(json_candidates[0]).is_file():
-                return FileResponse(json_candidates[0])
+            for base in bases:
+                base_resolved = base.resolve()
+                json_candidates = glob.glob(base.as_posix() + f"/**/{glob.escape(filename)}.json", recursive=True)
+                for raw in json_candidates:
+                    cand = Path(raw)
+                    if _is_safe_file_in_base(cand, base_resolved):
+                        return FileResponse(cand)
         except Exception as e:
-            return JSONResponse({"error": e}, status_code=500)
+            return JSONResponse({"error": str(e)}, status_code=500)
 
-    async def get_preview_thumbnail(base_path: Path, filename: str = None, blob: bool = False):
-        if base_path is None or (not base_path.exists()):
+    async def get_preview_thumbnail(base_paths, filename: str = None, blob: bool = False):
+        bases = _existing_bases(base_paths)
+        if not bases or _is_unsafe_name(filename):
             return Response(status_code=404)
 
         try:
-            img_glob = glob.glob(base_path.as_posix() + f"/**/{glob.escape(filename)}.*", recursive=True)
-            img_candidates = [img for img in img_glob if Path(img).suffix in [".png", ".jpg", ".jpeg", ".webp", ".gif"] and Path(img).is_file()]
-            if img_candidates is not None and len(img_candidates) > 0:
-                if blob:
-                    return FileResponse(img_candidates[0])
-                else:
-                    return JSONResponse({"url": urllib.parse.quote(img_candidates[0])})
+            for base in bases:
+                base_resolved = base.resolve()
+                img_glob = glob.glob(base.as_posix() + f"/**/{glob.escape(filename)}.*", recursive=True)
+                img_candidates = [
+                    Path(img)
+                    for img in img_glob
+                    if Path(img).suffix.lower() in [".png", ".jpg", ".jpeg", ".webp", ".gif"]
+                    and _is_safe_file_in_base(Path(img), base_resolved)
+                ]
+                if img_candidates:
+                    if blob:
+                        return FileResponse(img_candidates[0])
+                    else:
+                        return JSONResponse({"url": urllib.parse.quote(img_candidates[0].as_posix())})
         except Exception as e:
-            return JSONResponse({"error": e}, status_code=500)
+            return JSONResponse({"error": str(e)}, status_code=500)
 
     @app.post("/tacapi/v1/refresh-temp-files")
     async def api_refresh_temp_files():
@@ -798,29 +891,38 @@ def api_tac(_: gr.Blocks, app: FastAPI):
 
     @app.get("/tacapi/v1/lora-info/{lora_name}")
     async def get_lora_info(lora_name):
-        return await get_json_info(LORA_PATH, lora_name)
+        return await get_json_info(get_lora_dirs(), lora_name)
 
     @app.get("/tacapi/v1/lyco-info/{lyco_name}")
     async def get_lyco_info(lyco_name):
-        return await get_json_info(LYCO_PATH, lyco_name)
+        return await get_json_info(get_lyco_dirs(), lyco_name)
 
     @app.get("/tacapi/v1/lora-cached-hash/{lora_name}")
     async def get_lora_cached_hash(lora_name: str):
-        path_glob = glob.glob(LORA_PATH.as_posix() + f"/**/{glob.escape(lora_name)}.*", recursive=True)
-        paths = [lora for lora in path_glob if Path(lora).suffix in [".safetensors", ".ckpt", ".pt"] and Path(lora).is_file()]
-        if paths is not None and len(paths) > 0:
-            path = paths[0]
-            hash = hashes.sha256_from_cache(path, f"lora/{lora_name}", path.endswith(".safetensors"))
-            if hash is not None:
-                return hash
-        
+        if _is_unsafe_name(lora_name):
+            return None
+        for base in _existing_bases(get_lora_dirs()):
+            base_resolved = base.resolve()
+            path_glob = glob.glob(base.as_posix() + f"/**/{glob.escape(lora_name)}.*", recursive=True)
+            paths = [
+                Path(lora)
+                for lora in path_glob
+                if Path(lora).suffix.lower() in [".safetensors", ".ckpt", ".pt"]
+                and _is_safe_file_in_base(Path(lora), base_resolved)
+            ]
+            if paths:
+                path_str = paths[0].as_posix()
+                hash = hashes.sha256_from_cache(path_str, f"lora/{lora_name}", path_str.endswith(".safetensors"))
+                if hash is not None:
+                    return hash
+
         return None
 
     def get_path_for_type(type):
         if type == "lora":
-            return LORA_PATH
+            return get_lora_dirs()
         elif type == "lyco":
-            return LYCO_PATH
+            return get_lyco_dirs()
         elif type == "hypernetwork":
             return HYP_PATH
         elif type == "embedding":
@@ -838,7 +940,7 @@ def api_tac(_: gr.Blocks, app: FastAPI):
 
     @app.get("/tacapi/v1/wildcard-contents")
     async def get_wildcard_contents(basepath: str, filename: str):
-        if basepath is None or basepath == "":
+        if basepath is None or basepath == "" or _is_unsafe_name(filename):
             return Response(status_code=404)
 
         base = Path(basepath)
@@ -847,20 +949,21 @@ def api_tac(_: gr.Blocks, app: FastAPI):
         base = base.resolve()
         # Only allow the known wildcard folders as base paths
         allowed_bases = [WILDCARD_PATH] + list(WILDCARD_EXT_PATHS or [])
-        if base not in [Path(p).resolve() for p in allowed_bases] or (not base.exists()):
+        if base not in [Path(p).resolve() for p in allowed_bases if p is not None] or (not base.exists()):
             return Response(status_code=404)
 
         try:
             wildcard_path = Path(os.path.normpath(base.joinpath(filename)))
             # Prevent path traversal out of the wildcard folder
-            if not wildcard_path.is_relative_to(base) or wildcard_path.suffix.lower() != ".txt":
+            if (
+                not wildcard_path.is_relative_to(base)
+                or wildcard_path.suffix.lower() != ".txt"
+                or not _is_safe_file_in_base(wildcard_path, base)
+            ):
                 return Response(status_code=404)
-            if wildcard_path.exists() and wildcard_path.is_file():
-                return FileResponse(wildcard_path)
-            else:
-                return Response(status_code=404)
+            return FileResponse(wildcard_path)
         except Exception as e:
-            return JSONResponse({"error": e}, status_code=500)
+            return JSONResponse({"error": str(e)}, status_code=500)
 
     @app.get("/tacapi/v1/refresh-styles-if-changed")
     async def refresh_styles_if_changed():
@@ -887,7 +990,7 @@ def api_tac(_: gr.Blocks, app: FastAPI):
                 else:
                     func()
             except sqlite3.Error as e:
-                return JSONResponse({"error": e.__cause__}, status_code=500)
+                return JSONResponse({"error": str(e.__cause__ or e)}, status_code=500)
         else:
             return JSONResponse({"error": "Database not initialized"}, status_code=500)
 

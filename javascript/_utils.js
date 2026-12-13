@@ -38,10 +38,19 @@ function parseCSV(str) {
 
 // Load file
 async function readFile(filePath, json = false, cache = false) {
-    if (!cache)
-        filePath += `?${new Date().getTime()}`;
+    if (!cache) {
+        const sep = filePath.includes("?") ? (filePath.endsWith("?") ? "" : "&") : "?";
+        filePath += `${sep}${new Date().getTime()}`;
+    }
 
-    let response = await fetch(`file=${filePath}`);
+    const prefix = window.gradio_config?.api_prefix
+        ? `${window.gradio_config.api_prefix.replace(/^\/+|\/+$/g, "")}/file=`
+        : "file=";
+
+    let response = await fetch(`${prefix}${filePath}`);
+    if (response.status === 404 && prefix !== "file=") {
+        response = await fetch(`file=${filePath}`);
+    }
 
     if (response.status != 200) {
         console.error(`Error loading file "${filePath}": ` + response.status, response.statusText);
@@ -328,14 +337,13 @@ function escapeHTML(unsafeText) {
 // For black/whitelisting
 function updateModelName() {
     let sdm = gradioApp().querySelector("#setting_sd_model_checkpoint");
-    let modelDropdown =  sdm?.querySelector("input") || sdm?.querySelector("select");
-    if (modelDropdown) {
-        currentModelName = modelDropdown.value;
-    } else {
-        // Fallback for intermediate versions
-        modelDropdown = sdm?.querySelector("span.single-select");
-        currentModelName = modelDropdown?.textContent || "";
+    let modelDropdown = sdm?.querySelector("input") || sdm?.querySelector("select");
+    let val = modelDropdown?.value?.trim() || "";
+    if (!val) {
+        val = sdm?.querySelector("span.single-select")?.textContent?.trim() || "";
     }
+    currentModelName = val || window.opts?.sd_model_checkpoint || "";
+    currentModelHash = gradioApp().querySelector("#sd_checkpoint_hash")?.title || window.opts?.sd_checkpoint_hash || currentModelHash || "";
 }
 
 // From https://stackoverflow.com/a/61975440, how to detect JS value changes

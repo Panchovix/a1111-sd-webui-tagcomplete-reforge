@@ -29,10 +29,15 @@ const autocompleteCSS = `
     .autocompleteParent {
         display: flex;
         position: absolute;
-        z-index: 999;
+        z-index: 2000;
         max-width: calc(100% - 1.5rem);
         flex-wrap: wrap;
         gap: 10px;
+    }
+    .gradio-textbox:has(.autocompleteParent),
+    .gradio-textbox .input-container:has(.autocompleteParent),
+    .gradio-textbox label:has(.autocompleteParent) {
+        overflow: visible !important;
     }
     .autocompleteResults {
         background-color: var(--results-bg) !important;
@@ -213,6 +218,8 @@ async function syncOptions() {
             global: opts["tac_active"],
             txt2img: opts["tac_activeIn.txt2img"],
             img2img: opts["tac_activeIn.img2img"],
+            video: opts["tac_activeIn.video"] ?? true,
+            audio: opts["tac_activeIn.audio"] ?? true,
             negativePrompts: opts["tac_activeIn.negativePrompts"],
             thirdParty: opts["tac_activeIn.thirdParty"],
             modelList: opts["tac_activeIn.modelList"],
@@ -302,11 +309,15 @@ async function syncOptions() {
     // Contrary to the other loads, this one shouldn't happen on a first time load
     if (TAC_CFG && newCFG.modelSortOrder !== TAC_CFG.modelSortOrder) {
         const dropdown = gradioApp().querySelector("#setting_tac_modelSortOrder");
-        dropdown.style.opacity = 0.5;
-        dropdown.style.pointerEvents = "none";
+        if (dropdown) {
+            dropdown.style.opacity = 0.5;
+            dropdown.style.pointerEvents = "none";
+        }
         await refreshTacTempFiles(true);
-        dropdown.style.opacity = null;
-        dropdown.style.pointerEvents = null;
+        if (dropdown) {
+            dropdown.style.opacity = null;
+            dropdown.style.pointerEvents = null;
+        }
     }
 
     // Update CSS if maxResults changed
@@ -325,6 +336,11 @@ async function syncOptions() {
 
     // Apply changes
     TAC_CFG = newCFG;
+    if (tacInitialized) {
+        getTextAreas().forEach(area => {
+            if (area) addAutocompleteToArea(area);
+        });
+    }
 
     // Callback
     await processQueue(QUEUE_AFTER_CONFIG_CHANGE, null);
@@ -649,7 +665,7 @@ async function insertTextAtCursor(textArea, result, tagword, tabCompletedWithout
     let weightedTags = [...prompt.matchAll(WEIGHT_REGEX)]
         .map(match => match[1])
         .sort((a, b) => a.length - b.length);
-    let tags = [...prompt.match(TAG_REGEX())].sort((a, b) => a.length - b.length);
+    let tags = [...(prompt.match(TAG_REGEX()) || [])].sort((a, b) => a.length - b.length);
     
     if (weightedTags !== null && tags !== null) {
         // Create a working copy of the normal tags
@@ -1146,7 +1162,10 @@ function checkKeywordInsertionUndo(textArea, event) {
 
 async function autocomplete(textArea, prompt, fixedTag = null) {
     // Return if the function is deactivated in the UI
-    if (!isEnabled()) return;
+    if (!isEnabled() || !isAreaActiveInConfig(getTextAreaIdentifier(textArea))) {
+        hideResults(textArea);
+        return;
+    }
 
     // Guard for empty prompt
     if (prompt.length === 0) {
@@ -1162,7 +1181,7 @@ async function autocomplete(textArea, prompt, fixedTag = null) {
         let weightedTags = [...prompt.matchAll(WEIGHT_REGEX)]
             .map(match => match[1])
             .sort((a, b) => a.length - b.length);
-        let tags = [...prompt.match(TAG_REGEX())].sort((a, b) => a.length - b.length);
+        let tags = [...(prompt.match(TAG_REGEX()) || [])].sort((a, b) => a.length - b.length);
         
         if (weightedTags !== null && tags !== null) {
             // Create a working copy of the normal tags
@@ -1356,7 +1375,7 @@ async function autocomplete(textArea, prompt, fixedTag = null) {
 
 function navigateInList(textArea, event) {
     // Return if the function is deactivated in the UI or the current model is excluded due to white/blacklist settings
-    if (!isEnabled()) return;
+    if (!isEnabled() || !isAreaActiveInConfig(getTextAreaIdentifier(textArea))) return;
 
     let keys = TAC_CFG.keymap;
 
@@ -1501,26 +1520,91 @@ async function refreshEmbeddings() {
     console.log("TAC: Refreshed embeddings");
 }
 
-function addAutocompleteToArea(area) {
-    // Return if autocomplete is disabled for the current area type in config
-    let textAreaId = getTextAreaIdentifier(area);
+function isAreaActiveInConfig(textAreaId) {
+    if (!TAC_CFG) return false;
     if ((!TAC_CFG.activeIn.img2img && textAreaId.includes("img2img"))
         || (!TAC_CFG.activeIn.txt2img && textAreaId.includes("txt2img"))
-        || (!TAC_CFG.activeIn.negativePrompts && textAreaId.includes("n"))
+        || (!TAC_CFG.activeIn.video && textAreaId.includes(".video"))
+        || (!TAC_CFG.activeIn.audio && textAreaId.includes(".audio"))
+        || (!TAC_CFG.activeIn.negativePrompts && textAreaId.includes(".n"))
         || (!TAC_CFG.activeIn.thirdParty && textAreaId.includes("thirdParty"))) {
+        return false;
+    }
+    return true;
+}
+
+var lastFocusedArea = null;
+const tacBoundElements = new WeakSet();
+
+function extractTagsFromPrompt(prompt) {
+    if (!prompt || !TAC_CFG) return [];
+    let weightedTags = [...prompt.matchAll(WEIGHT_REGEX)]
+        .map(match => match[1])
+        .sort((a, b) => a.length - b.length);
+    let tags = [...(prompt.match(TAG_REGEX()) || [])].sort((a, b) => a.length - b.length);
+    let workingTags = [...tags];
+    for (const weightedTag of weightedTags) {
+        const matchIndex = workingTags.findIndex(tag =>
+            tag === weightedTag && !tag.startsWith("<[") && !tag.startsWith("$(")
+        );
+        if (matchIndex !== -1) {
+            workingTags.splice(matchIndex, 1);
+        }
+    }
+    return workingTags.concat(weightedTags);
+}
+
+function addAutocompleteToArea(area) {
+    if (!area) return;
+    // Return if autocomplete is disabled for the current area type in config
+    let textAreaId = getTextAreaIdentifier(area);
+    if (!isAreaActiveInConfig(textAreaId)) {
         return;
     }
 
     // Only add listeners once
     if (!area.classList.contains('autocomplete')) {
+        if (area.parentElement) {
+            area.parentElement.style.overflow = "visible";
+            if (getComputedStyle(area.parentElement).position === "static") {
+                area.parentElement.style.position = "relative";
+            }
+        }
+        const lbl = area.closest("label");
+        if (lbl) lbl.style.overflow = "visible";
+        const blk = area.closest(".block, .gradio-textbox");
+        if (blk) blk.style.overflow = "visible";
+
         // Add our new element
         var resultsDiv = createResultsDiv(area);
         area.parentNode.insertBefore(resultsDiv, area.nextSibling);
         // Hide by default so it doesn't show up on page load
         hideResults(area);
 
+        let acTimer = null;
+        const scheduleAutocomplete = () => {
+            if (acTimer !== null) clearTimeout(acTimer);
+            const wait = Math.max(0, Number(TAC_CFG?.delayTime) || 0);
+            if (wait === 0) {
+                autocomplete(area, area.value);
+            } else {
+                acTimer = setTimeout(() => {
+                    acTimer = null;
+                    autocomplete(area, area.value);
+                }, wait);
+            }
+        };
+
+        area.addEventListener('focus', () => {
+            if (lastFocusedArea !== area) {
+                lastFocusedArea = area;
+                previousTags = extractTagsFromPrompt(area.value);
+            }
+        });
+
         // Add autocomplete event listener
         area.addEventListener('input', (e) => {
+            lastFocusedArea = area;
             updateRuby(area, area.value);
 
             // Cancel autocomplete itself if the event has no inputType (e.g. because it was triggered by the updateInput() function)
@@ -1533,7 +1617,7 @@ function addAutocompleteToArea(area) {
                 setTimeout(() => { hideBlocked = false; }, 100);
             }
 
-            debounce(autocomplete(area, area.value), TAC_CFG.delayTime);
+            scheduleAutocomplete();
             checkKeywordInsertionUndo(area, e);
         });
         // Add focusout event listener
@@ -1555,65 +1639,81 @@ function addAutocompleteToArea(area) {
     }
 }
 
-// One-time setup, triggered from onUiUpdate
+function bindTacElementOnce(selector, eventName, handler) {
+    const attach = (el) => {
+        if (!el || tacBoundElements.has(el)) return;
+        tacBoundElements.add(el);
+        el.addEventListener(eventName, handler);
+    };
+    gradioApp().querySelectorAll(selector).forEach(attach);
+    if (typeof onElementMounted === "function") {
+        onElementMounted(selector, attach);
+    }
+}
+
+// One-time setup, triggered from initTagAutocomplete
 async function setup() {
     // Load external files needed by completion extensions
     await processQueue(QUEUE_FILE_LOAD, null);
 
-    // Find all textareas
+    // Find all currently mounted textareas
     let textAreas = getTextAreas();
 
-    // Add mutation observer to accordions inside a base that has onDemand set to true
+    // Register lazy mount / on-demand observers
     addOnDemandObservers(addAutocompleteToArea);
 
     // Add event listener to apply settings button so we can mirror the changes to our internal config
-    let applySettingsButton = gradioApp().querySelector("#tab_settings #settings_submit") || gradioApp().querySelector("#tab_settings > div > .gr-button-primary");
-    applySettingsButton?.addEventListener("click", () => {
+    bindTacElementOnce("#tab_settings #settings_submit, #settings_submit, #tab_settings > div > .gr-button-primary", "click", () => {
         // Wait 500ms to make sure the settings have been applied to the webui opts object
-        setTimeout(async () => { 
+        setTimeout(async () => {
             await syncOptions();
         }, 500);
     });
+
     // Add change listener to our quicksettings to change our internal config without the apply button for them
-    let quicksettings = gradioApp().querySelector('#quicksettings');
-    let commonQueryPart = "[id^=setting_tac] > label";
-    quicksettings?.querySelectorAll(`${commonQueryPart} input, ${commonQueryPart} textarea, ${commonQueryPart} select`).forEach(e => {
-        e.addEventListener("change", () => {
-            setTimeout(async () => { 
+    bindTacElementOnce("#quicksettings [id^=setting_tac] input, #quicksettings [id^=setting_tac] textarea, #quicksettings [id^=setting_tac] select", "change", () => {
+        setTimeout(async () => {
+            await syncOptions();
+        }, 500);
+    });
+    const observeQuicksettingDropdown = (e) => {
+        if (!e || tacBoundElements.has(e)) return;
+        tacBoundElements.add(e);
+        observeElement(e, "value", () => {
+            setTimeout(async () => {
                 await syncOptions();
             }, 500);
         });
-    });
-    quicksettings?.querySelectorAll(`[id^=setting_tac].gradio-dropdown input`).forEach(e => {
-        observeElement(e, "value", () => {
-            setTimeout(async () => { 
-                await syncOptions();
-            }, 500);
-        })
-    });
+    };
+    gradioApp().querySelectorAll("#quicksettings [id^=setting_tac].gradio-dropdown input").forEach(observeQuicksettingDropdown);
+    if (typeof onElementMounted === "function") {
+        onElementMounted("#quicksettings [id^=setting_tac].gradio-dropdown input", observeQuicksettingDropdown);
+    }
+
     // Listener for internal temp files refresh button
-    gradioApp().querySelector("#refresh_tac_refreshTempFiles")?.addEventListener("click", refreshTacTempFiles);
+    bindTacElementOnce("#refresh_tac_refreshTempFiles", "click", refreshTacTempFiles);
 
     // Also add listener for external network refresh button (plus triggering python code)
-    let alreadyAdded = new Set();
-    ["#img2img_extra_refresh", "#txt2img_extra_refresh", ".extra-network-control--refresh"].forEach(e => {
-        const elems = gradioApp().querySelectorAll(e);
-        elems.forEach(elem => {
-            if (!elem || alreadyAdded.has(elem)) return;
+    bindTacElementOnce(".extra-network-control--refresh, #txt2img_extra_refresh, #img2img_extra_refresh, #video_extra_refresh, #audio_extra_refresh", "click", () => {
+        refreshTacTempFiles(true);
+    });
 
-            alreadyAdded.add(elem);
-            elem.addEventListener("click", ()=>{
-                refreshTacTempFiles(true);
-            });
+    // Track checkpoint / option changes in both instant and Load on Generation modes
+    updateModelName();
+    if (typeof onOptionsChanged === "function") {
+        onOptionsChanged(() => {
+            updateModelName();
         });
-    })
+    }
 
     // Add mutation observer for the model hash text to also allow hash-based blacklist again
-    let modelHashText = gradioApp().querySelector("#sd_checkpoint_hash");
-    updateModelName();
-    if (modelHashText) {
-        currentModelHash = modelHashText.title
-        let modelHashObserver = new MutationObserver((mutationList, observer) => {
+    const attachModelHashObserver = (modelHashText) => {
+        if (!modelHashText || tacBoundElements.has(modelHashText)) return;
+        tacBoundElements.add(modelHashText);
+        if (modelHashText.title) {
+            currentModelHash = modelHashText.title;
+        }
+        let modelHashObserver = new MutationObserver((mutationList) => {
             for (const mutation of mutationList) {
                 if (mutation.type === "attributes" && mutation.attributeName === "title") {
                     currentModelHash = mutation.target.title;
@@ -1623,57 +1723,62 @@ async function setup() {
             }
         });
         modelHashObserver.observe(modelHashText, { attributes: true });
+    };
+    attachModelHashObserver(gradioApp().querySelector("#sd_checkpoint_hash"));
+    if (typeof onElementMounted === "function") {
+        onElementMounted("#sd_checkpoint_hash", attachModelHashObserver);
     }
 
-    // Not found, we're on a page without prompt textareas
-    if (textAreas.every(v => v === null || v === undefined)) return;
-    // Already added or unnecessary to add
-    if (gradioApp().querySelector('.autocompleteParent.p')) {
-        if (gradioApp().querySelector('.autocompleteParent.n') || !TAC_CFG.activeIn.negativePrompts) {
-            return;
-        }
-    } else if (!TAC_CFG.activeIn.txt2img && !TAC_CFG.activeIn.img2img) {
-        return;
-    }
-
-    textAreas.forEach(area => addAutocompleteToArea(area));
+    textAreas.forEach(area => {
+        if (area) addAutocompleteToArea(area);
+    });
 
     // Add style to dom
-    let acStyle = document.createElement('style');
-    let mode = (document.querySelector(".dark") || gradioApp().querySelector(".dark")) ? 0 : 1;
-    // Check if we are on webkit
-    let browser = navigator.userAgent.toLowerCase().indexOf('firefox') > -1 ? "firefox" : "other";
+    if (!document.getElementById("tac-autocomplete-css")) {
+        let acStyle = document.createElement('style');
+        acStyle.id = "tac-autocomplete-css";
+        let mode = (document.querySelector(".dark") || gradioApp().querySelector(".dark")) ? 0 : 1;
+        // Check if we are on webkit
+        let browser = navigator.userAgent.toLowerCase().indexOf('firefox') > -1 ? "firefox" : "other";
 
-    let css = autocompleteCSS;
-    // Replace vars with actual values (can't use actual css vars because of the way we inject the css)
-    Object.keys(styleColors).forEach((key) => {
-        css = css.replaceAll(`var(${key})`, styleColors[key][mode]);
-    })
-    Object.keys(browserVars).forEach((key) => {
-        css = css.replaceAll(`var(${key})`, browserVars[key][browser]);
-    })
+        let css = autocompleteCSS;
+        // Replace vars with actual values (can't use actual css vars because of the way we inject the css)
+        Object.keys(styleColors).forEach((key) => {
+            css = css.replaceAll(`var(${key})`, styleColors[key][mode]);
+        });
+        Object.keys(browserVars).forEach((key) => {
+            css = css.replaceAll(`var(${key})`, browserVars[key][browser]);
+        });
 
-    if (acStyle.styleSheet) {
-        acStyle.styleSheet.cssText = css;
-    } else {
-        acStyle.appendChild(document.createTextNode(css));
+        if (acStyle.styleSheet) {
+            acStyle.styleSheet.cssText = css;
+        } else {
+            acStyle.appendChild(document.createTextNode(css));
+        }
+        document.head.appendChild(acStyle);
     }
-    document.head.appendChild(acStyle);
 
     // Callback
     await processQueue(QUEUE_AFTER_SETUP, null);
 }
+
 var tacLoading = false;
-onUiUpdate(async () => {
-    if (tacLoading) return;
-    if (Object.keys(opts).length === 0) return;
-    if (TAC_CFG) return;
+var tacInitialized = false;
+async function initTagAutocomplete() {
+    if (tacLoading || tacInitialized || TAC_CFG) return;
+    if (typeof opts === "undefined" || Object.keys(opts).length === 0) return;
     tacLoading = true;
-    // Get our tag base path from the temp file
-    tagBasePath = await readFile(`tmp/tagAutocompletePath.txt`);
-    // Load config from webui opts
-    await syncOptions();
-    // Rest of setup
-    setup();
-    tacLoading = false;
-});
+    try {
+        tagBasePath = (await readFile("tmp/tagAutocompletePath.txt"))?.trim();
+        if (!tagBasePath) return;
+        await syncOptions();
+        await setup();
+        tacInitialized = true;
+    } finally {
+        tacLoading = false;
+    }
+}
+if (typeof onOptionsAvailable === "function") {
+    onOptionsAvailable(initTagAutocomplete);
+}
+onUiUpdate(initTagAutocomplete);

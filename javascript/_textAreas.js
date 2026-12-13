@@ -5,15 +5,19 @@
 
 // Core text area selectors
 const core = [
-    "#txt2img_prompt > label > textarea",
-    "#img2img_prompt > label > textarea",
-    "#txt2img_neg_prompt > label > textarea",
-    "#img2img_neg_prompt > label > textarea",
-    ".prompt > label > textarea",
-    "#txt2img_edit_style_prompt > label > textarea",
-    "#txt2img_edit_style_neg_prompt > label > textarea",
-    "#img2img_edit_style_prompt > label > textarea",
-    "#img2img_edit_style_neg_prompt > label > textarea"
+    "#txt2img_prompt textarea",
+    "#img2img_prompt textarea",
+    "#video_prompt textarea",
+    "#audio_prompt textarea",
+    "#txt2img_neg_prompt textarea",
+    "#img2img_neg_prompt textarea",
+    "#video_neg_prompt textarea",
+    "#audio_neg_prompt textarea",
+    ".prompt textarea",
+    "#txt2img_edit_style_prompt textarea",
+    "#txt2img_edit_style_neg_prompt textarea",
+    "#img2img_edit_style_prompt textarea",
+    "#img2img_edit_style_neg_prompt textarea"
 ];
 
 // Third party text area selectors
@@ -42,6 +46,27 @@ const thirdParty = {
         "selectors": [
             "Additional tags (split by comma)",
             "Exclude tags (split by comma)"
+        ]
+    },
+    "reforge-tagger": {
+        "base": "#tab_reforge_tagger_tab",
+        "hasIds": false,
+        "onDemand": true,
+        "onDemandType": "tab",
+        "selectors": [
+            "Keep tags (always keep if detected)",
+            "Exclude tags (comma-separated)",
+            "Additional tags"
+        ]
+    },
+    "reforge-tagger-ids": {
+        "base": "#tab_reforge_tagger",
+        "hasIds": true,
+        "onDemand": true,
+        "onDemandType": "tab",
+        "selectors": [
+            "#reforge_tagger_additional_tags textarea",
+            "#reforge_tagger_exclude_tags textarea"
         ]
     },
     "tiled-diffusion-t2i": {
@@ -136,6 +161,20 @@ const thirdParty = {
     }
 }
 
+function findMatchingThirdPartyTextAreas(base, selectors) {
+    if (!base) return [];
+    let allTextAreas = [...base.querySelectorAll("textarea, input[type='text']")];
+    return allTextAreas.filter(ta => {
+        if ([...(ta.parentElement?.childNodes || [])].some(x => selectors.includes(x.innerText?.trim?.() || x.innerText))) {
+            return true;
+        }
+        const lbl = ta.closest("label") || ta.closest(".gradio-textbox");
+        return Boolean(
+            lbl && [...lbl.querySelectorAll("[data-testid='block-info'], span")].some(x => selectors.includes(x.textContent?.trim()))
+        );
+    });
+}
+
 function getTextAreas() {
     // First get all core text areas
     let textAreas = [...gradioApp().querySelectorAll(core.join(", "))];
@@ -149,18 +188,32 @@ function getTextAreas() {
             // Safety check
             if (!base) continue;
 
-            let allTextAreas = [...base.querySelectorAll("textarea, input[type='text']")];
-
-            // Filter the text areas where the adjacent label matches one of the selectors
-            let matchingTextAreas = allTextAreas.filter(ta => [...ta.parentElement.childNodes].some(x => entry.selectors.includes(x.innerText)));
+            let matchingTextAreas = findMatchingThirdPartyTextAreas(base, entry.selectors);
             textAreas = textAreas.concat(matchingTextAreas);
         }
-    };
+    }
 
-    return textAreas;
+    return [...new Set(textAreas)];
 }
 
 function addOnDemandObservers(setupFunction) {
+    if (typeof onElementMounted === "function") {
+        onElementMounted(core.join(", "), (el) => setupFunction(el));
+        for (const [key, entry] of Object.entries(thirdParty)) {
+            if (entry.hasIds) {
+                if (entry.selectors?.length) {
+                    onElementMounted(entry.selectors.join(", "), (el) => setupFunction(el));
+                }
+            } else if (entry.base) {
+                onElementMounted(`${entry.base} textarea, ${entry.base} input[type='text']`, () => {
+                    const b = gradioApp().querySelector(entry.base);
+                    if (b) findMatchingThirdPartyTextAreas(b, entry.selectors).forEach(x => setupFunction(x));
+                });
+            }
+        }
+        return;
+    }
+
     for (const [key, entry] of Object.entries(thirdParty)) {
         if (!entry.onDemand) continue;
 
@@ -186,7 +239,7 @@ function addOnDemandObservers(setupFunction) {
                         }
 
                         newChildren.forEach(child => {
-                            if (child.classList.contains("gradio-accordion") || child.querySelector(".gradio-accordion")) {
+                            if (child.nodeType === 1 && (child.classList?.contains("gradio-accordion") || child.querySelector?.(".gradio-accordion"))) {
                                 let newAccordions = [...child.querySelectorAll(".gradio-accordion")];
                                 newAccordions.forEach(nAcc => accObserver.observe(nAcc, { childList: true }));
                             }
@@ -200,10 +253,7 @@ function addOnDemandObservers(setupFunction) {
                             // Safety check
                             if (!base) continue;
 
-                            let allTextAreas = [...base.querySelectorAll("textarea, input[type='text']")];
-
-                            // Filter the text areas where the adjacent label matches one of the selectors
-                            let matchingTextAreas = allTextAreas.filter(ta => [...ta.parentElement.childNodes].some(x => entry.selectors.includes(x.innerText)));
+                            let matchingTextAreas = findMatchingThirdPartyTextAreas(base, entry.selectors);
                             matchingTextAreas.forEach(x => setupFunction(x));
                         }
                     }
@@ -211,39 +261,36 @@ function addOnDemandObservers(setupFunction) {
             });
             accObserver.observe(acc, { childList: true });
         });
-    };
+    }
 }
 
 const thirdPartyIdSet = new Set();
 // Get the identifier for the text area to differentiate between positive and negative
 function getTextAreaIdentifier(textArea) {
-    let txt2img_p = gradioApp().querySelector('#txt2img_prompt > label > textarea');
-    let txt2img_n = gradioApp().querySelector('#txt2img_neg_prompt > label > textarea');
-    let img2img_p = gradioApp().querySelector('#img2img_prompt > label > textarea');
-    let img2img_n = gradioApp().querySelector('#img2img_neg_prompt > label > textarea');
-
     let modifier = "";
-    switch (textArea) {
-        case txt2img_p:
-            modifier = ".txt2img.p";
-            break;
-        case txt2img_n:
-            modifier = ".txt2img.n";
-            break;
-        case img2img_p:
-            modifier = ".img2img.p";
-            break;
-        case img2img_n:
-            modifier = ".img2img.n";
-            break;
-        default:
-            // If the text area is not a core text area, it must be a third party text area
-            // Add it to the set of third party text areas and get its index as a unique identifier
-            if (!thirdPartyIdSet.has(textArea))
-                thirdPartyIdSet.add(textArea);
+    if (textArea?.matches?.("#txt2img_prompt textarea")) {
+        modifier = ".txt2img.p";
+    } else if (textArea?.matches?.("#txt2img_neg_prompt textarea")) {
+        modifier = ".txt2img.n";
+    } else if (textArea?.matches?.("#img2img_prompt textarea")) {
+        modifier = ".img2img.p";
+    } else if (textArea?.matches?.("#img2img_neg_prompt textarea")) {
+        modifier = ".img2img.n";
+    } else if (textArea?.matches?.("#video_prompt textarea")) {
+        modifier = ".video.p";
+    } else if (textArea?.matches?.("#video_neg_prompt textarea")) {
+        modifier = ".video.n";
+    } else if (textArea?.matches?.("#audio_prompt textarea")) {
+        modifier = ".audio.p";
+    } else if (textArea?.matches?.("#audio_neg_prompt textarea")) {
+        modifier = ".audio.n";
+    } else {
+        // If the text area is not a core text area, it must be a third party text area
+        // Add it to the set of third party text areas and get its index as a unique identifier
+        if (!thirdPartyIdSet.has(textArea))
+            thirdPartyIdSet.add(textArea);
 
-            modifier = `.thirdParty.ta${[...thirdPartyIdSet].indexOf(textArea)}`;
-            break;
+        modifier = `.thirdParty.ta${[...thirdPartyIdSet].indexOf(textArea)}`;
     }
     return modifier;
 }
