@@ -404,7 +404,15 @@ function showResults(textArea) {
     let previewDiv = gradioApp().querySelector(`.autocompleteParent${textAreaId} .sideInfo`);
     previewDiv.style.display = "none";
 }
+// Results and keyboard selection belong to a single focused prompt.
+let activeCompletion = null;
+
+function cancelCompletion(textArea) {
+    if (activeCompletion?.area === textArea) activeCompletion = null;
+}
+
 function hideResults(textArea) {
+    cancelCompletion(textArea);
     let textAreaId = getTextAreaIdentifier(textArea);
     let resultsDiv = gradioApp().querySelector('.autocompleteParent' + textAreaId);
 
@@ -1175,6 +1183,13 @@ async function autocomplete(textArea, prompt, fixedTag = null) {
         return;
     }
 
+    // The browser may already expose the next edit when a timer fires.
+    // Do not run the diff twice for the same prompt and dismiss its matches.
+    if (fixedTag === null && activeCompletion?.area === textArea && activeCompletion.prompt === prompt) return;
+    const request = {area: textArea, prompt};
+    activeCompletion = request;
+    const isCurrent = () => activeCompletion === request && textArea.value === prompt && textArea.isConnected;
+
     if (fixedTag === null) {
         // Match tags with RegEx to get the last edited one
         // We also match for the weighting format (e.g. "tag:1.0") here, and combine the two to get the full tag word set
@@ -1242,6 +1257,7 @@ async function autocomplete(textArea, prompt, fixedTag = null) {
 
     // Process all parsers
     let resultCandidates = (await processParsers(textArea, prompt))?.filter(x => x.length > 0);
+    if (!isCurrent()) return;
     // If one ore more result candidates match, use their results
     if (resultCandidates && resultCandidates.length > 0) {
         // Flatten our candidate(s)
@@ -1345,6 +1361,7 @@ async function autocomplete(textArea, prompt, fixedTag = null) {
         // Request use counts from the DB
         const names = TAC_CFG.frequencyIncludeAlias ? tagNames.concat(aliasNames) : tagNames;
         const counts = await getUseCounts(names, types, isNegative) || [];
+        if (!isCurrent()) return;
 
         // Pre-calculate weights to prevent duplicate work
         const resultBiasMap = new Map();
@@ -1584,15 +1601,16 @@ function addAutocompleteToArea(area) {
         let acTimer = null;
         const scheduleAutocomplete = () => {
             if (acTimer !== null) clearTimeout(acTimer);
+            const prompt = area.value;
             const wait = Math.max(0, Number(TAC_CFG?.delayTime) || 0);
-            if (wait === 0) {
-                autocomplete(area, area.value);
-            } else {
-                acTimer = setTimeout(() => {
-                    acTimer = null;
-                    autocomplete(area, area.value);
-                }, wait);
-            }
+            const run = () => {
+                acTimer = null;
+                if (area.isConnected && area.value === prompt && lastFocusedArea === area) {
+                    autocomplete(area, prompt);
+                }
+            };
+            if (wait === 0) run();
+            else acTimer = setTimeout(run, wait);
         };
 
         area.addEventListener('focus', () => {
@@ -1620,13 +1638,20 @@ function addAutocompleteToArea(area) {
             scheduleAutocomplete();
             checkKeywordInsertionUndo(area, e);
         });
-        // Add focusout event listener
+        // Cancel work immediately but leave time to click a suggestion.
+        const cancelPending = () => {
+            clearTimeout(acTimer);
+            acTimer = null;
+            cancelCompletion(area);
+        };
+        area.addEventListener('focusout', cancelPending);
         area.addEventListener('focusout', debounce(() => {
-            if (!hideBlocked)
-                hideResults(area);
+            if (!hideBlocked && !area.matches(':focus')) hideResults(area);
         }, 400));
-        // Add up and down arrow event listener
-        area.addEventListener('keydown', (e) => navigateInList(area, e));
+        area.addEventListener('keydown', (e) => {
+            if (e.key === TAC_CFG?.keymap?.Close) cancelPending();
+            navigateInList(area, e);
+        });
         // CompositionEnd fires after the user has finished IME composing
         // We need to block hide here to prevent the enter key from insta-closing the results
         area.addEventListener('compositionend', () => {
